@@ -10,9 +10,11 @@ A nonogram (paint-by-numbers) solver in a single TypeScript file, no dependencie
 
 Line propagation first: for every row and column, an exact prefix/suffix dynamic program over the clue blocks enumerates the placements consistent with the known cells and fixes every cell that is the same in all of them, iterated to a fixpoint. Then full probing at the root (every undecided cell tried both ways, fixed when one side contradicts), per-node probing of the most-constrained line, and backtracking search that branches over a line's placements when there are few of them and over a single cell otherwise, with propagation at every node. All work is budgeted by puzzle size and node counts, never by the wall clock, so two runs on the same set produce byte-identical outputs.
 
+Puzzles are solved smallest first. Probe trials run under a soft per-trial work allowance: a trial that would spend more is cut off and counts as inconclusive, never as a contradiction. The largest puzzles skip the root full probe (on a near-empty 60+ grid it spends most of the budget and fixes almost nothing) and get a much smaller line-solve budget than the rest, so the whole set's worst case stays a small fraction of the wall on any machine. A puzzle that exhausts its budget is answered with its best grid, completed row by row with the first placement consistent with the propagated cells.
+
 ## Practice score
 
-Practice 6/10, 600,000 (the six smaller puzzles solved; the four 60-70 puzzles are left at the best-effort grid). Slowest practice execution about 20 s of the 60 s wall budget. The house baseline (line-guess 1.0.0) scores 200,000 on the same practice set.
+Practice 6/10, 600,000 (the six smaller puzzles solved; the four 60-70 puzzles are left at the best-effort grid). Slowest practice execution about 7.6 s of the 60 s wall budget. The house baseline (line-guess 1.0.0) scores 200,000 on the same practice set.
 
 ## How to run it
 

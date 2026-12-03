@@ -278,6 +278,11 @@ interface State {
   maxLineSolves: number;
   maxNodes: number;
   fixedIdx: number;
+  // Per-trial propagation allowance for probing: a probe trial that would
+  // spend more than this is cut off ('softbudget') and counts as
+  // inconclusive, never as a contradiction. Equals maxLineSolves outside
+  // probe trials, so ordinary propagation only sees the hard budget.
+  softLimit: number;
 }
 
 function gridLine(grid: Int8Array, p: Puzzle, line: number, out: Int8Array): void {
@@ -315,6 +320,7 @@ function propagate(grid: Int8Array, p: Puzzle, st: State, sc: Scratch, seedLines
     const vals = buf.subarray(0, n);
     st.lineSolves++;
     if (st.lineSolves > st.maxLineSolves) return 'budget';
+    if (st.lineSolves > st.softLimit) return 'softbudget';
     let undecided = false;
     for (let i = 0; i < n; i++) if (vals[i] === UNKNOWN) { undecided = true; break; }
     if (!undecided) {
@@ -404,12 +410,15 @@ function probe(grid: Int8Array, p: Puzzle, st: State, sc: Scratch, line: number)
       const trial = grid.slice();
       trial[idx] = v;
       const seed = line < p.h ? [line, p.h + i] : [i, line];
+      st.softLimit = st.lineSolves + 6 * (p.w + p.h);
       const r = propagate(trial, p, st, sc, seed);
+      st.softLimit = st.maxLineSolves;
       if (r === 'contradiction') {
         fixed = v === FILLED ? EMPTY : FILLED;
         break;
       }
       if (r === 'budget') return 'budget';
+      if (r === 'softbudget') continue;
       if (r === 'solved') {
         grid.set(trial);
         return 'solved';
@@ -441,12 +450,15 @@ function fullProbe(grid: Int8Array, p: Puzzle, st: State, sc: Scratch): string {
       for (const v of [FILLED, EMPTY]) {
         const trial = grid.slice();
         trial[idx] = v;
+        st.softLimit = st.lineSolves + 6 * (p.w + p.h);
         const r = propagate(trial, p, st, sc, [y, p.h + x]);
+        st.softLimit = st.maxLineSolves;
         if (r === 'contradiction') {
           fix = v === FILLED ? EMPTY : FILLED;
           break;
         }
         if (r === 'budget') return 'budget';
+        if (r === 'softbudget') continue;
         if (r === 'solved') {
           solved = trial;
           break;
@@ -476,8 +488,12 @@ function search(grid: Int8Array, p: Puzzle, st: State, sc: Scratch, seedLines: n
   if (r === 'solved') return grid;
   if (r !== 'stuck') return null;
   // At the root only, probe every undecided cell: on the medium puzzles this
-  // settles nearly the whole grid before any branching.
-  if (st.nodes === 1) {
+  // settles nearly the whole grid before any branching. On the largest
+  // puzzles it is skipped: measured on the practice set, a full root probe
+  // there spends most of the puzzle's budget and fixes almost no cells (a
+  // single guessed cell on a near-empty 60+ grid rarely contradicts), while
+  // the same budget spent on search nodes at least bounds the work.
+  if (st.nodes === 1 && p.w * p.h <= 2500) {
     const fp = fullProbe(grid, p, st, sc);
     if (fp === 'solved') return grid;
     if (fp === 'contradiction' || fp === 'budget') return null;
@@ -542,6 +558,40 @@ function search(grid: Int8Array, p: Puzzle, st: State, sc: Scratch, seedLines: n
   return null;
 }
 
+// First placement of a line consistent with its known cells, or null when
+// none is found within a small deterministic step budget. Used only to
+// complete the best-effort grid of an unsolved puzzle.
+function firstPlacement(vals: Int8Array, clues: number[]): Int8Array | null {
+  const n = vals.length;
+  const k = clues.length;
+  const out = new Int8Array(n).fill(EMPTY);
+  let steps = 0;
+  const rec = (b: number, pos: number): boolean => {
+    if (++steps > 20000) return false;
+    if (b === k) {
+      for (let i = pos; i < n; i++) if (vals[i] === FILLED) return false;
+      return true;
+    }
+    const len = clues[b]!;
+    let rem = 0;
+    for (let j = b + 1; j < k; j++) rem += clues[j]! + 1;
+    const lastStart = n - len - rem;
+    for (let s = pos; s <= lastStart; s++) {
+      let ok = true;
+      for (let i = pos; i < s; i++) if (vals[i] === FILLED) { ok = false; break; }
+      if (!ok) break;
+      for (let i = s; i < s + len; i++) if (vals[i] === EMPTY) { ok = false; break; }
+      if (!ok) continue;
+      for (let i = s; i < s + len; i++) out[i] = FILLED;
+      if (rec(b + 1, s + len + 1)) return true;
+      for (let i = s; i < s + len; i++) out[i] = EMPTY;
+      if (steps > 20000) return false;
+    }
+    return false;
+  };
+  return rec(0, 0) ? out : null;
+}
+
 function solvePuzzle(p: Puzzle): Int8Array {
   const cells = p.w * p.h;
   let maxK = 0;
@@ -551,17 +601,39 @@ function solvePuzzle(p: Puzzle): Int8Array {
     lineSolves: 0,
     nodes: 0,
     // Work budgets scale with puzzle size only, never with the clock. The
-    // per-puzzle line-solve budget is deliberately modest: the four largest
-    // puzzles cannot be allowed to burn the whole 60 s wall between them.
-    maxLineSolves: 60000 + 30 * cells,
+    // four largest puzzles get a much smaller line-solve budget than the
+    // rest: on the practice set none of them comes close to solving, and at
+    // the old budget each one burned ~5 s of the run on this machine (the
+    // server sandbox is slower still, which is what timed the first entry
+    // out). Capped near 54k line solves each, the whole set's worst case
+    // stays a small fraction of the 60 s wall on any machine.
+    maxLineSolves: cells <= 2500 ? 60000 + 30 * cells : 45000 + 2 * cells,
     maxNodes: 400 + 2 * cells,
     fixedIdx: -1,
+    softLimit: 0,
   };
+  st.softLimit = st.maxLineSolves;
   const grid = new Int8Array(cells).fill(UNKNOWN);
   const out = search(grid, p, st, sc);
   if (out !== null) return out;
-  // Budget exhausted or unsolved: answer the best-effort grid (unknowns empty)
-  // so the instance stays answered in the stated format.
+  // Budget exhausted or unsolved: answer the best grid we have. Complete
+  // each row that still has undecided cells with the first placement
+  // consistent with its known cells (the propagated cells are sound, so
+  // one always exists), then empty whatever is left, so the instance
+  // stays answered in the stated format.
+  const buf = new Int8Array(p.w);
+  for (let y = 0; y < p.h; y++) {
+    let open = false;
+    for (let x = 0; x < p.w; x++) {
+      buf[x] = grid[y * p.w + x]!;
+      if (buf[x] === UNKNOWN) open = true;
+    }
+    if (!open) continue;
+    const placement = firstPlacement(buf, p.rows[y]!);
+    if (placement !== null) {
+      for (let x = 0; x < p.w; x++) grid[y * p.w + x] = placement[x]!;
+    }
+  }
   for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) grid[i] = EMPTY;
   return grid;
 }
@@ -569,8 +641,13 @@ function solvePuzzle(p: Puzzle): Int8Array {
 function main(): void {
   const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  for (const id of readdirSync(input).sort()) {
-    const p = parsePuzzle(readFileSync(join(input, id, 'puzzle.txt'), 'utf8'));
+  // Solve smallest first: the cheap puzzles are banked before any large
+  // one starts, so a slow machine can never starve them of the wall.
+  const jobs = readdirSync(input)
+    .sort()
+    .map((id) => ({ id, p: parsePuzzle(readFileSync(join(input, id, 'puzzle.txt'), 'utf8')) }))
+    .sort((a, b) => a.p.w * a.p.h - b.p.w * b.p.h);
+  for (const { id, p } of jobs) {
     const grid = solvePuzzle(p);
     const lines: string[] = [];
     for (let y = 0; y < p.h; y++) {
